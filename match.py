@@ -2,6 +2,7 @@
 
   python -I tools/match.py show  <where> [words]         the game's code at an address
   python -I tools/match.py check <source> <where> [--sym NAME] [--cc CC] [--flags "..."]
+                                 [--set NAME: a named line of config/<version>/flagsets.txt]
   python -I tools/match.py sweep <source> <where> [--sym NAME]   every compiler x flag set
 
 <where> is an address of code.bin (0x003D6790) or Module:offset (Battle:0x4F508), always the
@@ -18,10 +19,21 @@ unverified, and the function is then 'match?' and not 'match'. the function
 must also be as long as the game's (config/<version>/functions.csv, from
 tools/functable.py): a source that compiles to the first part of it differs.
 
+a word whose symbol the linker resolved to a fixed address has no relocation left in a module.
+a line `NAME = absolute:0x30000000` of symbols.txt names such a symbol: the game's word must then
+be that number plus the source's addend, and must not be one the loader fills (absolute_word()).
+
+a module's word can hold an address of another module or of the executable: the game's relocation
+names the program and the place. the symbol is then looked up in that program (foreign_place()),
+and the word is the same only if the program and the address plus the addend are.
+
 the linker's own changes are modelled, as the game shows them (inlined(), probes/linkinline):
 a bl to a function that only returns is a NOP (`mov r0, r0`) in the game, a bl to a function of
 one plain instruction and a return is that instruction, and a tail call (`b`) to the function
 placed right after is a NOP. the callee must still be named; any other call is compared as one.
+when every call to a function of one instruction was replaced, the linker can leave the function
+itself out, and it has no address to name: a source in src/<program>/inlined/ may then define it
+(dropped()). the same goes for a function that only returns, in a program that holds none.
 
 Thumb code (functions.csv's mode) is compared half word by half word, a call (bl, or blx
 to ARM code) by its target and a word of the pool like ARM's. the source must be compiled
@@ -45,6 +57,7 @@ import itanium
 import functable
 import honest
 
+WEAK = 2             # a symbol's binding: one that a definition elsewhere replaces (a class's vtable)
 R_ARM_PC24, R_ARM_ABS32, R_ARM_REL32, R_ARM_CALL, R_ARM_JUMP24 = 1, 2, 3, 28, 29
 BRANCHES = (R_ARM_PC24, R_ARM_CALL, R_ARM_JUMP24)
 
@@ -63,6 +76,15 @@ FLAG_SETS = [
     "--cpu=MPCore --fpmode=ieee_no_fenv --apcs=/interwork -O3 -Otime --split_sections",
     "--cpu=MPCore --fpmode=fast --apcs=/interwork -O3 -Otime --split_sections --forceinline --data_reorder",
 ]
+
+
+# the local symbol armcc puts at each jump table (`switch`): of the kind of a function, but a
+# place inside one. the words of an ARM table are absolute addresses made from it
+SWITCH = "__switch$$"
+
+
+def is_switch(sym):
+    return sym["name"] == SWITCH and sym["kind"] == 2 and sym["bind"] == 0
 
 
 class Object:
@@ -105,7 +127,7 @@ class Object:
         return b"" if s["kind"] == 8 else self.data[s["off"]:s["off"] + s["size"]]
 
     def functions(self):
-        return [s for s in self.symbols if s["kind"] == 2 and 0 < s["section"] < len(self.sections)]
+        return [s for s in self.symbols if s["kind"] == 2 and 0 < s["section"] < len(self.sections) and not is_switch(s)]
 
     def function(self, wanted=None, hint=None):
         funcs = self.functions()
@@ -122,12 +144,16 @@ class Object:
 
     def body(self, func):
         """(bytes, relocations by offset, thumb) of a function: to the next function of its
-        section or the section's end, so its literal pool is part of it."""
+        section or the section's end, so its literal pool is part of it. the symbol of a jump
+        table's word gets `inside`: where it is in this function."""
         index = func["section"]
         start = func["value"] & ~1
         later = [f["value"] & ~1 for f in self.functions() if f["section"] == index and (f["value"] & ~1) > start]
         end = min(later) if later else self.sections[index]["size"]
         relocs = {off - start: r for off, r in self.relocs.get(index, {}).items() if start <= off < end}
+        for off, (kind, sym) in relocs.items():
+            if is_switch(sym) and sym["section"] == index:
+                relocs[off] = (kind, dict(sym, inside=sym["value"] - start))
         return self.content(index)[start:end], relocs, bool(func["value"] & 1)
 
 
@@ -153,11 +179,13 @@ def locate(text):
 
 
 _symbols = None
+_absolute = {}       # the symbols of symbols.txt with a fixed address, by name
 _exports = None
 
 
-def symbol_address(name, image):
-    """(module or None, address) of a symbol, or None when it has none."""
+def load_symbols():
+    """reads config/<version>/symbols.txt once: the places in a program, and the fixed addresses
+    (`NAME = absolute:0x...`), which are in none and the same in every version."""
     global _symbols
     if _symbols is None:
         _symbols = {}
@@ -165,13 +193,22 @@ def symbol_address(name, image):
         if path.exists():
             for line in path.read_text(encoding="utf-8").splitlines():
                 m = re.match(r"\s*([^#\s=]+)\s*=\s*(?:([\w.]+):)?(?:0x)?([0-9A-Fa-f]+)", line)
-                if m:
+                if m and m.group(2) == "absolute":
+                    _absolute[m.group(1)] = int(m.group(3), 16)
+                elif m:
                     _symbols[(m.group(2), m.group(1))] = int(m.group(3), 16)
-    prog = image.name[:-4] if image.name.endswith(".cro") else image.name
-    for module in (prog, None):
-        if (module, name) in _symbols:
-            return module, image.translate(_symbols[(module, name)])
-    # the executable's own exported names (static.crs): what the modules import by name
+
+
+def absolute_address(sym):
+    """the fixed address symbols.txt gives a symbol the source only declares, or None. one the
+    source defines has a place of its own and never gets it."""
+    load_symbols()
+    return _absolute.get(sym["name"]) if sym["name"] and sym["section"] == 0 else None
+
+
+def exported():
+    """{name: address} of the executable's own exported names (static.crs), read once: what the
+    modules import by name."""
     global _exports
     if _exports is None:
         _exports = {}
@@ -179,8 +216,18 @@ def symbol_address(name, image):
         if static.exists():
             import cro
             _exports = cro.Cro(static).exports()
-    if image.name == "code.bin" and name in _exports:     # a module reaches them by import
-        return (None, image.translate(_exports[name]))
+    return _exports
+
+
+def symbol_address(name, image):
+    """(module or None, address) of a symbol, or None when it has none."""
+    load_symbols()
+    prog = image.name[:-4] if image.name.endswith(".cro") else image.name
+    for module in (prog, None):
+        if (module, name) in _symbols:
+            return module, image.translate(_symbols[(module, name)])
+    if image.name == "code.bin" and name in exported():     # a module reaches them by import
+        return (None, image.translate(exported()[name]))
     # the address in the name, also inside a C++ mangled one (_Z12sub_003D6790Ph)
     m = re.search(r"(?:sub|data|f|t)_(?:[A-Za-z]\w*?_)?([0-9A-Fa-f]{8})", name)
     if m:
@@ -348,10 +395,10 @@ def inlined(image, target):
     the linker's branch inlining, as the game shows it (probes/linkinline): no bl of the game
     goes to a function that only returns (1,139 in code.bin, 2,577 in the modules), and only
     21 of some 77,000 go to one of an instruction and a return, those whose instruction is a
-    NOP or VFP; a `b` (a tail call) is never replaced. so a bl to a function that only returns
-    is a NOP, and one to a function of one plain instruction is that instruction, both under
-    the bl's condition (the game has `movmi r0, r0`). a call to another program (an import
-    stub) is a call."""
+    NOP or moves double registers (d16 to d31, a context switch); a `b` (a tail call) is never
+    replaced. so a bl to a function that only returns is a NOP, and one to a function of one
+    plain instruction is that instruction, both under the bl's condition (the game has
+    `movmi r0, r0`). a call to another program (an import stub) is a call."""
     mode = code_mode(image, target & ~1)
     if mode == "thumb":
         return NOP if image.bytes(target & ~1, 2) == b"\x70\x47" else None
@@ -361,13 +408,197 @@ def inlined(image, target):
     first = image.word(target)
     if first in returns:
         return NOP
-    if image.word(target + 4) not in returns or first >> 28 != 0xE or first == NOP:
+    return plain_instruction(first, image.word(target + 4))
+
+
+def single_transfer(word):
+    """whether a word is a VFP load or store of single registers (vldr, vstr, vldm, vstm), not
+    relative to pc. the game calls no function that is only one of these, about 30 of them, and
+    has `vstmia r0, {s0, s1, s2}`, a vector's constructor, where its calls are."""
+    return ((word >> 25) & 7 == 6 and (word >> 8) & 0xF == 10  # a transfer, coprocessor 10
+            and word & 0x01A00000 != 0                         # not vmov of two core registers
+            and (word >> 16) & 0xF != 15)
+
+
+def plain_instruction(first, second):
+    """first, when a function of the two words is one plain instruction and a return, so that
+    the linker writes it in place of a call; else None."""
+    if second not in (BX_LR, MOV_PC_LR) or first >> 28 != 0xE or first in (NOP, BX_LR, MOV_PC_LR):
         return None
+    if single_transfer(first):
+        return first
     if (first >> 26) & 3 == 3 or (first >> 25) & 7 == 5:      # coprocessor (VFP), branch
         return None
     if (first >> 16) & 0xF == 15 or (first >> 12) & 0xF == 15:  # reads or writes pc
         return None
     return first
+
+
+_INLINED = re.compile(r"^//[ \t]*inlined:[ \t]*(\S+)[ \t]*$", re.M)
+_dropped = {}
+
+
+def inlined_sources(program=None):
+    """the sources of the functions the linker left out: src/<program>/inlined/, of one program
+    (`main` for code.bin) or of all."""
+    return sorted(p for p in (config.ROOT / "src").glob(f"{program or '*'}/inlined/**/*") if p.suffix in (".c", ".cpp"))
+
+
+def inlined_stamp():
+    """a hash of those sources and their headers: every check's result depends on them."""
+    import hashlib
+    h = hashlib.sha1()
+    for p in inlined_sources():
+        h.update(p.relative_to(config.ROOT).as_posix().encode())
+        h.update(header_key(os.path.normcase(os.path.abspath(str(p)))).encode())
+    return h.hexdigest()
+
+
+def has_copy(image, first):
+    """whether a function of the game is that instruction and a return."""
+    module = image.name[:-4] if image.name.endswith(".cro") else image.name
+    for start, entry in functable.table().get(module, {}).items():
+        if entry[2] == "arm":
+            at = image.translate(start)
+            if at is not None and image.word(at) == first and image.word(at + 4) in (BX_LR, MOV_PC_LR):
+                return True
+    return False
+
+
+def has_empty(image):
+    """whether the game's program holds a function that only returns, ARM or Thumb. an entry that
+    cannot be read counts as one."""
+    module = image.name[:-4] if image.name.endswith(".cro") else image.name
+    for start, entry in functable.table().get(module, {}).items():
+        at = image.translate(start & ~1)
+        if at is None:
+            return True
+        if entry[2] == "arm":
+            if image.word(at) in (BX_LR, MOV_PC_LR):
+                return True
+        elif image.word(at & ~3) >> (8 * (at & 2)) & 0xFFFF == 0x4770:
+            return True
+    return False
+
+
+def dropped(image, name):
+    """the instruction of a function that the game has only where the linker inlined it, else
+    None. a source of src/<program>/inlined/ defines it, under a line `// inlined: <symbol>`. it
+    must compile (the project's compiler and flags) to one plain instruction and a return, by
+    the same rules as inlined(), without a trick (honest.py); and no function of the game may
+    be that instruction and a return, for then that one is the callee and is to be named.
+    a function that only returns is a NOP in place of the call; it is accepted only where the
+    program holds no function that only returns (has_empty())."""
+    key = (image.name, image.version, name)
+    if key not in _dropped:
+        _dropped[key] = None
+        module = image.name[:-4] if image.name.endswith(".cro") else image.name
+        program = "main" if module == "code.bin" else module
+        for source in inlined_sources(program):
+            if name not in _INLINED.findall(source.read_text(encoding="utf-8", errors="replace")):
+                continue
+            first = one_instruction(source, name)
+            if first == NOP:
+                if functable.table().get(module) and not has_empty(image):
+                    _dropped[key] = NOP
+            elif first is not None and functable.table() and not has_copy(image, first):
+                _dropped[key] = first
+            break
+    return _dropped[key]
+
+
+def one_instruction(source, name):
+    """the instruction of a function of a source that is only that and a return, NOP for one that
+    only returns, else None."""
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "unit.o"
+        ok, log = compile_source(source, config.DEFAULT_CC, config.DEFAULT_FLAGS, out)
+        if not ok or honest.reasons(source, log, config.DEFAULT_CC, config.DEFAULT_FLAGS):
+            return None
+        obj = Object(out)
+    found = [f for f in obj.functions() if f["name"] == name]
+    if len(found) != 1:
+        return None
+    code, relocs, thumb = obj.body(found[0])
+    if thumb or relocs:
+        return None
+    if len(code) == 4 and struct.unpack("<I", code)[0] in (BX_LR, MOV_PC_LR):
+        return NOP
+    if len(code) != 8:
+        return None
+    return plain_instruction(*struct.unpack("<2I", code))
+
+
+def absolute_word(image, at, name, wanted):
+    """what is wrong with the game's word at `at`, for a symbol with a fixed address (None: nothing).
+    the linker wrote the number itself, so the loader must not write the word."""
+    theirs = image.word(at)
+    if image.reloc(at) is not None:
+        return f"address of {name}: a fixed address, the game's word is relocated"
+    if theirs != wanted:
+        return f"address of {name}: {wanted:08X}, the game's is {theirs:08X}"
+    return None
+
+
+_NAMED_PLACE = re.compile(r"(?:sub|data|f|t)_(?:([A-Za-z]\w*?)_)?([0-9A-Fa-f]{8})")
+
+
+def program_name(image):
+    """the name of a program in the tables: code.bin, or a module's file name without .cro."""
+    return image.name[:-4] if image.name.endswith(".cro") else image.name
+
+
+def foreign_place(name, program):
+    """the main version's address of a symbol in one program, for a word of another program that
+    holds it, or None when it has no place there or more than one. only what names the program
+    counts: a line of symbols.txt with it (one without a program is of the executable), the
+    executable's exports, a class's vtable in the program's rows of vtables.csv, or the address
+    in the name with the module's name before it (none: the executable)."""
+    load_symbols()
+    executable = program == "code.bin"
+    places = {_symbols[key] for key in ((program, name),) + (((None, name),) if executable else ()) if key in _symbols}
+    if executable and name in exported():
+        places.add(exported()[name])
+    if name.startswith("_ZTV"):
+        at = vtable_address(name[4:], program)
+        if at is not None:
+            places.add(at - 8)
+    else:
+        for module, at in _NAMED_PLACE.findall(name):
+            if (module or "code.bin") == program:
+                places.add(int(at, 16))
+    if not places:
+        # C1 and D1 are C2 and D2, as in symbol_address()
+        m = re.fullmatch(r"(_Z.*[CD])1(E.*)", name)
+        return foreign_place(f"{m.group(1)}2{m.group(2)}", program) if m else None
+    return places.pop() if len(places) == 1 else None
+
+
+def foreign_word(image, sym, addend, loaded):
+    """(kind, text) of what is wrong with a word that the loader fills with an address of another
+    program, or None when it is the symbol's. loaded: (module, segment tag, addend), as
+    config.Image.reloc gives it. it is 'open', never a match, while the symbol has no one
+    place: none or two in that program, one in this program too, or a place only this file knows."""
+    name, (source, tag, plus) = sym["name"], loaded
+    text = f"address of {name or 'a place without a name'}: the game takes it from module {source}"
+    other = image.program(source)
+    where = other.tag_address(tag) if other is not None else None
+    if where is None or not name:
+        return "open", text
+    if sym["bind"] == 0 or (sym["section"] != 0 and sym["bind"] != WEAK):
+        return "open", text + ", ours is defined in this file"
+    if where & 1 and other.in_code(where):
+        return "open", text + ", Thumb code"
+    if foreign_place(name, program_name(image)) is not None:
+        return "open", text + ", the symbol has a place in this program too"
+    at = foreign_place(name, program_name(other))
+    if at is None:
+        return "open", text
+    at = other.translate(at)
+    if (at + addend) & 0xFFFFFFFF != (where + plus) & 0xFFFFFFFF:
+        return "diff", (f"address of {name}+{addend:#x} = {program_name(other)}:{at + addend:08X}, "
+                        f"the game's is {program_name(other)}:{where + plus:08X}")
+    return None
 
 
 def compare(image, addr, code, relocs, obj):
@@ -381,7 +612,22 @@ def compare(image, addr, code, relocs, obj):
                 out.append((off, "diff", f"{theirs:08X} / {mine:08X}"))
             continue
         kind, sym = relocs[off]
+        if kind == R_ARM_ABS32 and "inside" in sym:
+            # a jump table's word: the address of a place in this function, which must be the same
+            wanted = (addr + sym["inside"] + mine) & 0xFFFFFFFF
+            loaded = ("here", theirs) if image.name == "code.bin" else image.reloc(addr + off)
+            if loaded is None or loaded[0] != "here":
+                out.append((off, "diff", f"jump table: the game's word is not an address here ({theirs:08X})"))
+            elif loaded[1] != wanted:
+                out.append((off, "diff", f"jump table: ours goes to {wanted:08X}, the game's to {loaded[1]:08X}"))
+            continue
         name = sym["name"] or obj.sections[sym["section"]]["name"]
+        fixed = absolute_address(sym) if kind == R_ARM_ABS32 else None
+        if fixed is not None:
+            wrong = absolute_word(image, addr + off, name, (fixed + mine) & 0xFFFFFFFF)
+            if wrong:
+                out.append((off, "diff", wrong))
+            continue
         where = symbol_address(sym["name"], image) if sym["name"] else None
         if (kind in BRANCHES and where is not None and where[0] in (None, image.name, image.name[:-4])
                 and theirs != mine):
@@ -394,6 +640,12 @@ def compare(image, addr, code, relocs, obj):
                 # a tail call to the function the linker put right after this one: the
                 # branch to the next word is a NOP (in the game's own code no `b` to the next
                 # word is left, and 773 functions end in a NOP)
+                continue
+        if (kind in BRANCHES and where is None and sym["name"] and sym["section"] == 0
+                and (mine & 0x0F000000) == 0x0B000000 and (theirs & 0x0E000000) != 0x0A000000):
+            # a bl to a function the game has no copy of, only its instruction here
+            put = dropped(image, sym["name"])
+            if put is not None and theirs == (mine & 0xF0000000) | (put & 0x0FFFFFFF):
                 continue
         if kind in BRANCHES:
             # same condition and bl/b; a bl to Thumb code is linked as blx
@@ -441,7 +693,9 @@ def compare(image, addr, code, relocs, obj):
                 if (sym["name"], mine) != loaded[1]:
                     out.append((off, "diff", f"address of {name}+{mine:#x}, the game imports {loaded[1][0]}+{loaded[1][1]:#x}"))
             else:
-                out.append((off, "open", f"address of {name}: the game takes it from module {loaded[1][0]}"))
+                wrong = foreign_word(image, sym, mine, loaded[1])
+                if wrong:
+                    out.append((off, *wrong))
         elif kind == R_ARM_ABS32:
             if where is not None:
                 if (where[1] + mine) & 0xFFFFFFFF != theirs:
@@ -574,8 +828,9 @@ def check(source, where, sym=None, cc=None, flags=None, quiet=False, keep=None, 
 
 # results of check_many kept in build/<version>/check_cache/, by what they depend on: the
 # source and every header it includes, the compiler and flags, the version, the functions'
-# entries in the table, and what the judge reads (this file, honest.py, config.py, the flag
-# sets, the allowed tricks, symbols.txt, the vtables and the destructors' names). a tool that
+# entries in the table, and what the judge reads (this file, honest.py, config.py, cro.py, the flag
+# sets, the allowed tricks, symbols.txt, the vtables and the destructors' names, the sources of
+# src/<program>/inlined/). a tool that
 # checks the same candidate again gets its result without a compile.
 _INCLUDE = re.compile(r'^\s*#\s*include\s*"([^"]+)"', re.M)
 _stamp = None
@@ -588,7 +843,7 @@ def judge_stamp():
         import hashlib
         h = hashlib.sha1()
         tools = Path(__file__).resolve().parent
-        for f in (tools / "match.py", tools / "honest.py", tools / "config.py", tools / "itanium.py",
+        for f in (tools / "match.py", tools / "honest.py", tools / "config.py", tools / "itanium.py", tools / "cro.py",
                   config.CONFIG / "flagsets.txt", config.CONFIG / "honest_allow.txt", config.CONFIG / "symbols.txt",
                   config.CONFIG / "vtables.csv", config.ROOT / "config" / config.VERSION / "map.csv"):
             h.update(f.read_bytes() if f.exists() else b"-")
@@ -599,6 +854,7 @@ def judge_stamp():
                 for r in csv.DictReader(f):
                     if r["method"].startswith("~"):
                         h.update(f"{r['module']}:{r['start']}:{r['class']}|".encode())
+        h.update(inlined_stamp().encode())
         _stamp = h.hexdigest()
     return _stamp
 
@@ -896,11 +1152,16 @@ def main():
         if name == "check":
             s.add_argument("--cc")
             s.add_argument("--flags")
+            s.add_argument("--set", dest="flagset", help="a named line of flagsets.txt")
             s.add_argument("--keep", help="write the object here")
     a = p.parse_args()
     if a.cmd == "show":
         show(a.where, a.words)
     elif a.cmd == "check":
+        if a.flagset:
+            if a.cc or a.flags:
+                sys.exit("--set names the compiler and the flags: give it without --cc and --flags")
+            a.cc, a.flags = honest.flagset(a.flagset)
         status = check(a.source, a.where, a.sym, a.cc, a.flags, keep=a.keep)[0]
         sys.exit(0 if status == "match" else 1)
     else:

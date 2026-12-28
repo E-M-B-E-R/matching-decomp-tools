@@ -4,6 +4,7 @@
 
 a source names what it holds in lines of the form
   //! <where> <symbol or part of it> [cc=<compiler>] [flags=<flags, _ for spaces>]
+      [set=<a named line of config/<version>/flagsets.txt>, in place of cc= and flags=]
 (<where> as in match.py). each is compiled and compared; the table goes to
 build/<version>/report.txt and report.json (which tools/status.py draws) and
 the totals are printed. a match by a trick is "hack" and is not counted.
@@ -24,6 +25,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import config
+import honest
 import match
 
 # one line: a //! without a symbol is an error of its function (the symbol must not be read
@@ -49,6 +51,8 @@ def check_files(names):
         for where, sym, extra in LINE.findall(source.read_text(encoding="utf-8", errors="replace")):
             opts = dict(o.split("=", 1) for o in extra.split())
             options = (opts.get("cc"), opts.get("flags", "").replace("_", " ") or None)
+            if "set" in opts:
+                options = honest.flagset(opts["set"])
             by_options.setdefault(options, []).append((where, sym))
         for options, items in by_options.items():
             groups.setdefault(options, []).append((index, source, items))
@@ -67,10 +71,11 @@ class Keys:
         import functable
         judge = hashlib.sha1()
         tools = Path(__file__).resolve().parent
-        for f in (tools / "match.py", tools / "honest.py", tools / "config.py",
+        for f in (tools / "match.py", tools / "honest.py", tools / "config.py", tools / "cro.py",
                   config.CONFIG / "flagsets.txt", config.CONFIG / "honest_allow.txt", config.CONFIG / "symbols.txt",
-                  config.ROOT / "config" / config.VERSION / "map.csv"):
+                  config.CONFIG / "vtables.csv", config.ROOT / "config" / config.VERSION / "map.csv"):
             judge.update(f.read_bytes() if f.exists() else b"-")
+        judge.update(match.inlined_stamp().encode())
         judge.update(f"{config.DEFAULT_CC}|{config.DEFAULT_FLAGS}|{config.compiler(config.DEFAULT_CC)[0]}".encode())
         self.judge = judge.hexdigest()
         self.table = functable.table()
