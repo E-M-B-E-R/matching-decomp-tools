@@ -103,6 +103,8 @@ it is a viewer and a report; `match.py` is the judge.
 ## Needs
 
 Python 3.10 or later, `capstone` 5, the armcc builds of decomp.me in the project's `toolchain/`.
+Windows, or Linux with Wine (32-bit support too): `armcc.exe` then runs through `wine`, or the program
+`MATCH_WINE` names, in a Wine prefix of its own (`build/wine`, unless `WINEPREFIX` is set).
 Ghidra 12 with pyghidra for `functable.py`; IDA 9 with idalib for `local/ida.py` (optional).
 
 ## Rules the tools keep
